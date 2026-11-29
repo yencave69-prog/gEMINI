@@ -648,6 +648,16 @@ def generate_ai_response(prompt_text):
     st.error(f"⚠️ Mô hình `{model_name}` hiện đang bận. Vui lòng thử lại hoặc đổi mô hình khác ở cột bên trái! ({last_err})")
     st.stop()
 
+def _build_gen_config(max_tokens=65536, temp=0.3):
+    try:
+        return types.GenerateContentConfig(
+            temperature=temp,
+            max_output_tokens=max_tokens,
+            thinking_config=types.ThinkingConfig(thinking_budget=2048)
+        )
+    except Exception:
+        return types.GenerateContentConfig(temperature=temp, max_output_tokens=max_tokens)
+
 def stream_ai_response(prompt_text, visual_page_keys=None, query_text=""):
     k = get_active_api_key()
     if not k:
@@ -666,13 +676,14 @@ def stream_ai_response(prompt_text, visual_page_keys=None, query_text=""):
     contents.append(prompt_text)
 
     model_name = st.session_state.get("selected_model", "gemini-4-hydrogen")
-    cfg = types.GenerateContentConfig(temperature=0.3, max_output_tokens=65536)
+    cfg = _build_gen_config(max_tokens=65536, temp=0.3)
 
     placeholder = st.empty()
     placeholder.info(f"⚡ **Đang kết nối trực tiếp tới `{model_name}`...**")
 
     full_text = ""
     last_err = None
+    is_full_article = ("===HET_ON_TAP===" in prompt_text) or ("ARTICLE_8_PART" in prompt_text) or ("TRÌNH BÀY ĐẦY ĐỦ" in prompt_text)
 
     for attempt in range(3):
         try:
@@ -682,24 +693,34 @@ def stream_ai_response(prompt_text, visual_page_keys=None, query_text=""):
                 if chunk.text:
                     full_text += chunk.text
                     now = time.time()
-                    if now - last_render_time > 0.15:
+                    if now - last_render_time > 0.2:
                         placeholder.markdown(format_small_citations(full_text + " ▌"), unsafe_allow_html=True)
                         last_render_time = now
 
-            if full_text.strip() and len(full_text) < 2500 and "===HET_ON_TAP===" not in full_text:
-                placeholder.markdown(format_small_citations(full_text + "\n\n⏳ *Đang tải tiếp phần còn lại của bài viết...*"), unsafe_allow_html=True)
-                cont_prompt = (
-                    f"{prompt_text}\n\n---\n"
-                    f"BÀI VIẾT ĐANG VIẾT DỞ ĐẾN ĐÂY:\n{full_text}\n\n---\n"
-                    f"YÊU CẦU: Hãy viết TIẾP TỤC ngay từ chỗ đang bị dừng ở trên cho đến hết đầy đủ tất cả các mục còn lại (đến hết mục cuối, sơ đồ dot và 3 câu hỏi ===ON_TAP===). Không lặp lại phần đã viết."
+            # Vòng lặp tự động nối tiếp tối đa 3 chặng nếu luồng bị ngắt trước khi có thẻ kết thúc bài
+            cont_round = 0
+            while is_full_article and full_text.strip() and "===HET_ON_TAP===" not in full_text and cont_round < 3:
+                cont_round += 1
+                placeholder.markdown(
+                    format_small_citations(full_text + f"\n\n⏳ *Đang tự động tải tiếp phần còn lại (Chặng {cont_round})...*"),
+                    unsafe_allow_html=True
                 )
+                cont_prompt = (
+                    f"CHỦ ĐỀ/CÂU HỎI GỐC:\n{query_text}\n\n"
+                    f"NỘI DUNG BÀI ĐÃ VIẾT ĐẾN ĐÂY (BỊ NGẮT GIỮA CHỪNG):\n{full_text[-6000:]}\n\n---\n"
+                    f"YÊU CẦU BẮT BUỘC: Hãy viết TIẾP TỤC ngay từ chữ cuối cùng đang bị bỏ dở ở trên cho đến hết đầy đủ tất cả các mục còn lại của bài (bao gồm sơ đồ ```dot``` và đủ 3 câu hỏi trong cặp thẻ ===ON_TAP=== ... ===HET_ON_TAP===). KHÔNG lặp lại phần đã viết."
+                )
+                added_len = 0
                 for chunk2 in client.models.generate_content_stream(model=model_name, contents=[cont_prompt], config=cfg):
                     if chunk2.text:
                         full_text += chunk2.text
+                        added_len += len(chunk2.text)
                         now = time.time()
-                        if now - last_render_time > 0.15:
+                        if now - last_render_time > 0.2:
                             placeholder.markdown(format_small_citations(full_text + " ▌"), unsafe_allow_html=True)
                             last_render_time = now
+                if added_len < 100:
+                    break
 
             if full_text.strip():
                 placeholder.empty()
@@ -714,12 +735,12 @@ def stream_ai_response(prompt_text, visual_page_keys=None, query_text=""):
             if len(full_text) > 150:
                 try:
                     cont_prompt = (
-                        f"{prompt_text}\n\n---\nBÀI ĐANG VIẾT DỞ:\n{full_text}\n\n---\n"
-                        "Hãy viết TIẾP TỤC ngay từ câu đang bỏ dở ở trên cho đến hết toàn bộ các phần còn lại của bài học."
+                        f"BÀI ĐANG VIẾT DỞ:\n{full_text[-6000:]}\n\n---\n"
+                        "Hãy viết TIẾP TỤC ngay từ câu đang bỏ dở ở trên cho đến hết toàn bộ các mục còn lại (kết thúc bằng ===HET_ON_TAP===)."
                     )
                     res_rem = client.models.generate_content(model=model_name, contents=[cont_prompt], config=cfg)
                     if res_rem and res_rem.text:
-                        full_text += "\n" + res_rem.text
+                        full_text += res_rem.text
                     placeholder.empty()
                     return full_text
                 except Exception:
