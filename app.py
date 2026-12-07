@@ -171,7 +171,8 @@ def save_active_sessions():
     if qa_s:
         qa_light = {
             "query": qa_s.get("query", ""),
-            "matched_pages": qa_s.get("matched_pages", [])[:8],
+            "matched_pages": qa_s.get("matched_pages", [])[:60],
+            "ctx_stats": qa_s.get("ctx_stats"),
             "main_answer": qa_s.get("main_answer", ""),
             "discussions": qa_s.get("discussions", []),
             "saved_id": qa_s.get("saved_id"),
@@ -183,7 +184,8 @@ def save_active_sessions():
     if ns_s:
         ns_light = {
             "query": ns_s.get("query", ""),
-            "matched_pages": ns_s.get("matched_pages", [])[:8],
+            "matched_pages": ns_s.get("matched_pages", [])[:60],
+            "ctx_stats": ns_s.get("ctx_stats"),
             "main_answer": ns_s.get("main_answer", ""),
             "saved_id": ns_s.get("saved_id"),
             "end_quiz": ns_s.get("end_quiz"),
@@ -432,6 +434,127 @@ def smart_route_pages(query, books, max_pages=6):
     routed = "=== MỤC LỤC ĐỊNH HƯỚNG ===\n"
     for bk, p, t in combined: routed += f"\n\n=== SÁCH: {bk} | TRANG {p} ===\n{t[:2500]}"
     return routed, [(bk, p) for bk, p, _ in combined], [(bk, p) for bk, p, _ in combined][:1]
+
+# ==================== TRA CỨU SÂU (DÙNG CHO SOẠN BÀI) ====================
+DEPTH_PRESETS = {
+    "Chuẩn":   {"seeds": 5, "expand": 1, "max_pages": 15, "max_chars": 70000,  "page_chars": 6000},
+    "Sâu":     {"seeds": 6, "expand": 2, "max_pages": 28, "max_chars": 140000, "page_chars": 7000},
+    "Rất sâu": {"seeds": 8, "expand": 3, "max_pages": 45, "max_chars": 230000, "page_chars": 8000},
+}
+
+_DEEP_STOP = {
+    "là", "gì", "và", "của", "các", "trong", "như", "thế", "nào", "cho", "tôi", "hỏi", "về", "bệnh",
+    "cách", "tại", "sao", "vì", "khi", "bài", "soạn", "chuyên", "đề", "tóm", "tắt", "giải", "thích",
+    "hãy", "viết", "biết", "với", "một", "những", "được", "có", "không",
+}
+
+def deep_route_pages(query, books, depth="Sâu"):
+    """Tìm các trang 'lõi' của chủ đề rồi MỞ RỘNG sang các trang liền kề (vì một bài trong sách trải
+    dài nhiều trang liên tiếp), KHÔNG cắt cụt từng trang. Trả về (ctx, matched, vis, stats)."""
+    cfg = DEPTH_PRESETS.get(depth, DEPTH_PRESETS["Sâu"])
+    stats = {"pages": 0, "chars": 0, "seeds": 0, "books": []}
+    if not books:
+        return "", [], [], stats
+    n_seeds, expand = cfg["seeds"], cfg["expand"]
+    q_low = query.lower()
+
+    explicit = [int(p) for p in re.findall(r'(?:trang|tr\.?)\s*(\d+)', q_low)]
+    clean_q = re.sub(r'[^\w\s]', ' ', q_low)
+    terms = []
+    for t in clean_q.split():
+        if len(t) > 1 and t not in _DEEP_STOP and not t.isdigit() and t not in terms:
+            terms.append(t)
+    terms = terms[:8]
+
+    seeds = []
+    def add_seed(bk, p):
+        try: p = int(p)
+        except Exception: return
+        for sb, sp in seeds:
+            if sb == bk and abs(sp - p) <= expand: return   # đã nằm trong cửa sổ mở rộng của seed khác
+        if len(seeds) < n_seeds: seeds.append((bk, p))
+
+    for bk in books:
+        for p in explicit:
+            if get_page_data(bk, p): add_seed(bk, p)
+
+    ph = ",".join("?" * len(books))
+    tiers = []   # (query_fts, chỉ dùng khi còn thiếu seed?)
+    if len(terms) >= 2:
+        tiers.append(('"' + " ".join(terms[:6]) + '"', False))                                   # cụm từ nguyên văn
+        tiers.append(("NEAR(" + " ".join(f'"{t}"' for t in terms[:6]) + ", 15)", False))        # các từ nằm gần nhau
+    if terms:
+        tiers.append((" AND ".join(f'"{t}"' for t in terms[:6]), False))                         # đủ mọi từ khóa
+        tiers.append((" OR ".join(f'"{t}"' for t in terms), True))                               # có từ khóa nào cũng được
+
+    with get_db() as conn:
+        for fq, only_if_few in tiers:
+            if len(seeds) >= n_seeds: break
+            if only_if_few and len(seeds) >= max(2, n_seeds // 2): continue
+            try:
+                rows = conn.execute(
+                    f"SELECT book, page FROM pages WHERE pages MATCH ? AND book IN ({ph}) ORDER BY bm25(pages) LIMIT ?",
+                    (fq, *books, n_seeds * 3)).fetchall()
+            except Exception:
+                rows = []
+            for bk, p in rows: add_seed(bk, p)
+        if not seeds and terms:
+            for t in terms[:3]:
+                try:
+                    rows = conn.execute(f"SELECT book, page FROM pages WHERE book IN ({ph}) AND text LIKE ? LIMIT ?",
+                                        (*books, f"%{t}%", n_seeds)).fetchall()
+                except Exception:
+                    rows = []
+                for bk, p in rows: add_seed(bk, p)
+
+    if not seeds:
+        return "", [], [], stats
+
+    # Thứ tự ưu tiên: trang lõi trước, rồi lần lượt các trang liền kề ±1, ±2, ±3...
+    order, seen_k = [], set()
+    for d in range(0, expand + 1):
+        for bk, p in seeds:
+            for q in ([p] if d == 0 else [p - d, p + d]):
+                if q >= 1 and (bk, q) not in seen_k:
+                    seen_k.add((bk, q)); order.append((bk, q))
+    order = order[:cfg["max_pages"]]
+
+    by_book = {}
+    for bk, q in order: by_book.setdefault(bk, []).append(q)
+    texts = {}
+    with get_db() as conn:
+        for bk, pgs in by_book.items():
+            ph2 = ",".join("?" * len(pgs))
+            for pg, tx in conn.execute(f"SELECT page, text FROM pages WHERE book=? AND page IN ({ph2})", (bk, *pgs)):
+                texts[(bk, int(pg))] = tx or ""
+
+    kept, total = [], 0
+    for key in order:
+        tx = (texts.get(key) or "").strip()
+        if len(tx) < 20: continue
+        tx = tx[:cfg["page_chars"]]
+        if total + len(tx) > cfg["max_chars"]: continue
+        kept.append((key, tx)); total += len(tx)
+
+    bidx = {b: i for i, b in enumerate(books)}
+    kept.sort(key=lambda x: (bidx.get(x[0][0], 999), x[0][1]))   # đúng thứ tự trong sách để AI đọc liền mạch
+
+    routed = "=== CÁC TRANG SÁCH LIÊN QUAN (sắp theo đúng thứ tự trong sách) ==="
+    for (bk, p), tx in kept:
+        routed += f"\n\n=== SÁCH: {bk} | TRANG {p} ===\n{tx}"
+
+    stats = {"pages": len(kept), "chars": total, "seeds": len(seeds), "books": sorted({k[0] for k, _ in kept})}
+    return routed, [k for k, _ in kept], [seeds[0]], stats
+
+def show_ctx_caption(stats):
+    if not stats: return
+    pages, chars = stats.get("pages", 0), stats.get("chars", 0)
+    if pages == 0:
+        st.warning("⚠️ Không tìm thấy trang sách nào khớp chủ đề → AI phải viết bằng kiến thức chung. Hãy thử đổi từ khóa (ví dụ ghi đúng tên bệnh như trong sách) hoặc kiểm tra sách đã được lập chỉ mục chưa.")
+    elif chars < 6000:
+        st.warning(f"⚠️ AI chỉ đọc được {pages} trang ({chars:,} ký tự) – khá ít. Có thể từ khóa chưa khớp hoặc sách là bản scan (ảnh, không có chữ). Thử tăng 'Độ sâu tra cứu sách' hoặc đổi từ khóa.")
+    else:
+        st.caption(f"📚 AI đã đọc {pages} trang sách ({chars:,} ký tự) để soạn bài này.")
 
 @st.cache_data(max_entries=40, show_spinner=False)
 def get_page_image(fpath, page_index, zoom=1.1):
@@ -803,6 +926,17 @@ TRÌNH BÀY BÀI SOẠN ĐẦY ĐỦ 8 PHẦN CHUẨN LÂM SÀNG TỪ MỤC 1 Đ
 Cuối bài kèm sơ đồ ```dot ... ``` và 3 câu hỏi ôn tập trong cặp thẻ ===ON_TAP=== ... ===HET_ON_TAP===.
 """
 
+SOURCE_FIDELITY_RULES = """
+QUY TẮC BÁM SÁT & KHAI THÁC TRỌN VẸN NỘI DUNG SÁCH (ƯU TIÊN CAO NHẤT – PHẢI TUÂN THỦ TRƯỚC MỌI YÊU CẦU VỀ ĐỘ NGẮN GỌN):
+1. Phần TÀI LIỆU phía trên là các trang sách thật, gồm nhiều trang liên tiếp. Hãy đọc TOÀN BỘ rồi đưa VÀO BÀI mọi thông tin có liên quan đến chủ đề: định nghĩa, giải phẫu, cơ chế, TẤT CẢ hệ thống phân loại (tên tác giả, từng type/grade/độ và đặc điểm của từng loại), triệu chứng, tư thế chụp, góc đo, mọi con số (độ, mm, cm, tuần, tháng, %), chỉ định/chống chỉ định, kỹ thuật và đường mổ, thời gian bất động, mốc phục hồi chức năng, biến chứng kèm tỷ lệ, tiên lượng.
+2. TUYỆT ĐỐI KHÔNG tóm tắt sơ lược, không gộp nhiều loại/nhiều ý thành một câu, không bỏ sót con số, ví dụ hay chú thích hình. Sách liệt kê 6 loại thì bài phải đủ 6 loại; sách có bao nhiêu ý thì bài có bấy nhiêu ý. Nhắc lại các hình/bảng của sách (ví dụ "Hình 5.3") và mô tả nội dung của chúng nếu có trong văn bản.
+3. Mỗi ý lấy từ sách phải kèm [Trang X], ghi đúng trang chứa ý đó. Nếu nhiều sách cùng nói về một ý, nêu cả hai và chỉ ra điểm khác biệt (nếu có).
+4. Chỉ được dùng kiến thức ngoài sách khi sách KHÔNG đề cập mục đó; khi đó ghi rõ cuối ý: *(Bổ sung ngoài sách)* và không gắn [Trang X]. Không bịa số liệu, không bịa số trang.
+5. Bỏ qua trang/đoạn không liên quan đến chủ đề (có thể là trang liền kề thuộc bài khác).
+6. Độ dài bài phải tương xứng lượng thông tin trong sách: tài liệu càng nhiều thì bài càng dài và chi tiết (thông thường tối thiểu 3000–5000 từ). Không được dừng sớm, không được viết tiêu đề rồi để trống.
+7. Nếu phần TÀI LIỆU trống hoặc không có nội dung liên quan, hãy nói rõ điều đó ngay đầu bài thay vì tự viết từ trí nhớ như thể lấy từ sách.
+"""
+
 def format_small_citations(text: str):
     cleaned = clean_cite_spans_for_storage(text)
     cleaned = re.sub(r'`+(\s*\[\s*[^\]]*?[Tt]rang\s*\d+[^\]]*?\]\s*)`+', r'\1', cleaned)
@@ -838,7 +972,7 @@ def display_cited_pages(response_text, key_prefix="cite", candidate_pages=None):
                 if d: matched.append((bk, p, d)); break
     if not matched: return
     st.markdown("#### 📖 Nội dung & Hình ảnh trích xuất từ sách gốc:")
-    for idx, (bk, p, d) in enumerate(matched[:4]):
+    for idx, (bk, p, d) in enumerate(matched[:8]):
         page_cache_key = f"{bk}_{p}"
         with st.expander(f"📄 Xem gốc: {bk} - Trang {p}"):
             raw_txt = d["text"] or ""
@@ -1448,15 +1582,17 @@ if page == "Hỏi đáp":
             save_active_sessions()
             st.rerun()
 
+    st.select_slider("Độ sâu tra cứu sách (càng sâu AI đọc càng nhiều trang → bài càng đầy đủ, nhưng chậm hơn):",
+                     options=["Chuẩn", "Sâu", "Rất sâu"], value="Sâu", key="qa_depth")
     query = st.chat_input("Nhập câu hỏi (Nhấn Enter để gửi)...", key="qa_q")
     if query:
         books = st.session_state.get("_books", all_books_in_db)
         if not books: st.warning("Vui lòng chọn ít nhất 1 cuốn sách ở thanh bên trái.")
         else:
             with st.spinner("⏳ Đang tra cứu giáo trình và biên soạn câu trả lời..."):
-                ctx, matched, vis = smart_route_pages(query, books, max_pages=6)
+                ctx, matched, vis, ctx_stats = deep_route_pages(query, books, depth=st.session_state.get("qa_depth", "Sâu"))
                 q_low = query.lower()
-                is_specific = any(k in q_low for k in ["tại sao", "vì sao", "như thế nào", "khi nào", "bao lâu", "chỉ định", "biến chứng", "cơ chế", "là gì", "so sánh", "?"]) or len(q_low.split()) >= 6
+                is_specific = ("?" in q_low) or any(k in q_low for k in ["tại sao", "vì sao", "như thế nào", "khi nào", "bao lâu", "là gì", "so sánh"])
                 use_8 = (ans_mode == "Bài soạn") or (ans_mode == "Tự động" and not is_specific)
 
                 if not use_8:
@@ -1468,15 +1604,17 @@ TRÌNH BÀY ĐẦY ĐỦ DẠNG LIST CHO TỪNG Ý LỚN DƯỚI ĐÂY (TIÊU Đ
 **4. MẸO GHI NHỚ LÂU:** (Đặt trong blockquote `>`)
 **5. SƠ ĐỒ THUẬT TOÁN** ```dot ... ```
 **6. 3 CÂU HỎI TỰ LƯỢNG GIÁ CUỐI BÀI** (Đặt trong cặp thẻ ===ON_TAP=== ... ===HET_ON_TAP===)
+{SOURCE_FIDELITY_RULES}
 """
                 else:
-                    prompt = f"""TÀI LIỆU GIÁO TRÌNH:\n{ctx}\n\nCHỦ ĐỀ: "{query}"\n\n{PEDAGOGICAL_STYLE_RULES}\n{ARTICLE_8_PART_TEMPLATE}"""
+                    prompt = f"""TÀI LIỆU GIÁO TRÌNH:\n{ctx}\n\nCHỦ ĐỀ: "{query}"\n\n{PEDAGOGICAL_STYLE_RULES}\n{ARTICLE_8_PART_TEMPLATE}\n{SOURCE_FIDELITY_RULES}"""
 
                 ans_main = stream_ai_response(prompt, vis if use_vision else None, query_text=query)
                 st.session_state.qa_session = {
                     "query": query,
                     "matched_pages": matched,
                     "visual_keys": vis,
+                    "ctx_stats": ctx_stats,
                     "main_answer": ans_main,
                     "discussions": [],
                     "saved_id": None,
@@ -1491,6 +1629,7 @@ TRÌNH BÀY ĐẦY ĐỦ DẠNG LIST CHO TỪNG Ý LỚN DƯỚI ĐÂY (TIÊU Đ
     sess = st.session_state.qa_session
     if sess:
         st.markdown(f"**Chủ đề đang xem:** {sess['query']}")
+        show_ctx_caption(sess.get("ctx_stats"))
         render_article_and_recall(sess["main_answer"], key_prefix="qa_main")
         display_cited_pages(sess["main_answer"], candidate_pages=sess.get("matched_pages", []))
         st.markdown("---")
@@ -1524,11 +1663,11 @@ TRÌNH BÀY ĐẦY ĐỦ DẠNG LIST CHO TỪNG Ý LỚN DƯỚI ĐÂY (TIÊU Đ
             follow_q = st.text_input("Nhập nội dung hỏi thêm hoặc góp ý (Nhấn Enter để gửi):")
             if st.form_submit_button("Gửi yêu cầu") and follow_q.strip():
                 with st.spinner("⏳ Đang xử lý yêu cầu bổ sung..."):
-                    extra_ctx, _, ex_vis = smart_route_pages(sess["query"] + " " + follow_q, st.session_state.get("_books", []), max_pages=6)
+                    extra_ctx, _, ex_vis, _ = deep_route_pages(sess["query"] + " " + follow_q, st.session_state.get("_books", []), depth=st.session_state.get("qa_depth", "Sâu"))
                     if "chỉnh sửa" in mode.lower():
-                        sess["main_answer"] = stream_ai_response(f"TÀI LIỆU:\n{extra_ctx[:15000]}\nCHỦ ĐỀ: {sess['query']}\nBÀI CŨ: {sess['main_answer']}\nYÊU CẦU SỬA: {follow_q}\n{PEDAGOGICAL_STYLE_RULES}\n{ARTICLE_8_PART_TEMPLATE}\nViết lại toàn bài chi tiết kèm [Trang X].", ex_vis if use_vision else None, query_text=follow_q)
+                        sess["main_answer"] = stream_ai_response(f"TÀI LIỆU:\n{extra_ctx}\nCHỦ ĐỀ: {sess['query']}\nBÀI CŨ: {sess['main_answer']}\nYÊU CẦU SỬA: {follow_q}\n{PEDAGOGICAL_STYLE_RULES}\n{ARTICLE_8_PART_TEMPLATE}\n{SOURCE_FIDELITY_RULES}\nViết lại toàn bài chi tiết kèm [Trang X].", ex_vis if use_vision else None, query_text=follow_q)
                     else:
-                        ans_f = stream_ai_response(f"CHỦ ĐỀ GỐC: {sess['query']}\nTÀI LIỆU:\n{extra_ctx[:15000]}\nBÀI TRƯỚC:\n{sess['main_answer'][:4000]}\nYÊU CẦU: {follow_q}\n{PEDAGOGICAL_STYLE_RULES}\nGiải thích sâu sắc kèm [Trang X].", ex_vis if use_vision else None, query_text=follow_q)
+                        ans_f = stream_ai_response(f"CHỦ ĐỀ GỐC: {sess['query']}\nTÀI LIỆU:\n{extra_ctx[:60000]}\nBÀI TRƯỚC:\n{sess['main_answer'][:4000]}\nYÊU CẦU: {follow_q}\n{PEDAGOGICAL_STYLE_RULES}\n{SOURCE_FIDELITY_RULES}\nGiải thích sâu sắc kèm [Trang X].", ex_vis if use_vision else None, query_text=follow_q)
                         sess["discussions"].append({"type": "feedback", "user_text": follow_q, "ai_reply": ans_f, "time": datetime.datetime.now().strftime("%H:%M")})
                     save_active_sessions()
                     st.rerun()
@@ -1579,13 +1718,14 @@ elif page == "Bảng tin":
         st.markdown(f"## {ns['query']}")
         if not ns["main_answer"]:
             with st.spinner("⏳ Đang biên soạn bài chuyên đề 8 phần (kèm mục Hậu phẫu & Dặn dò)..."):
-                ctx, mp, _ = smart_route_pages(ns["query"], st.session_state.get("_books", all_books_in_db), max_pages=6)
-                ans_news = stream_ai_response(f"TÀI LIỆU:\n{ctx}\n{PEDAGOGICAL_STYLE_RULES}\nCHỦ ĐỀ: '{ns['query']}'\n{ARTICLE_8_PART_TEMPLATE}", query_text=ns["query"])
-                ns.update({"matched_pages": mp, "main_answer": ans_news})
+                ctx, mp, _, ctx_stats_n = deep_route_pages(ns["query"], st.session_state.get("_books", all_books_in_db), depth=st.session_state.get("qa_depth", "Sâu"))
+                ans_news = stream_ai_response(f"TÀI LIỆU:\n{ctx}\n{PEDAGOGICAL_STYLE_RULES}\nCHỦ ĐỀ: '{ns['query']}'\n{ARTICLE_8_PART_TEMPLATE}\n{SOURCE_FIDELITY_RULES}", query_text=ns["query"])
+                ns.update({"matched_pages": mp, "main_answer": ans_news, "ctx_stats": ctx_stats_n})
                 save_active_sessions()
                 gc.collect()
                 st.rerun()
 
+        show_ctx_caption(ns.get("ctx_stats"))
         render_article_and_recall(ns["main_answer"], key_prefix="news_main")
         display_cited_pages(ns["main_answer"], key_prefix="news_cite", candidate_pages=ns.get("matched_pages", []))
 
